@@ -1,0 +1,75 @@
+name: Sync dev to main
+
+on:
+  schedule:
+    - cron: '0 0 * * 1'  # 每周一 00:00 UTC（北京时间 08:00）
+  workflow_dispatch:
+
+concurrency:
+  group: sync-dev-to-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    if: github.repository == 'leahana/blog-images' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create or resume backup PR and merge dev into main
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const repo = context.repo;
+            const base = 'main';
+            const head = 'dev';
+            const { repos, pulls } = github.rest;
+            const { data: source } = await repos.getBranch({ ...repo, branch: head });
+            const sha = source.commit.sha;
+            const { data: diff } = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
+              ...repo, basehead: base + '...' + sha, per_page: 1
+            });
+            if (!diff.ahead_by) {
+              core.info('main 已包含 dev 的全部提交，跳过备份。');
+              return;
+            }
+
+            const { data: open } = await pulls.list({
+              ...repo, base, head: repo.owner + ':' + head, state: 'open'
+            });
+            let pr = open[0];
+            if (!pr) {
+              const date = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+              const created = await pulls.create({
+                ...repo, base, head,
+                title: 'chore: sync dev → main (' + date + ')',
+                body: '自动备份 dev 到 main。创建时有 ' + diff.ahead_by +
+                  ' 个待同步提交。使用合并提交保留历史，保留 dev 分支。'
+              });
+              pr = created.data;
+            }
+            core.info('检查备份 PR ' + pr.html_url);
+            const target = { ...repo, pull_number: pr.number };
+            // GitHub 在创建 PR 后异步计算可合并状态。
+            for (let attempt = 0; attempt < 10; attempt++) {
+              pr = (await pulls.get(target)).data;
+              if (pr.mergeable != null) break;
+              await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+            const fullName = repo.owner + '/' + repo.repo;
+            if (pr.head.repo?.full_name !== fullName || pr.base.repo.full_name !== fullName ||
+                pr.head.ref !== head || pr.base.ref !== base || pr.draft ||
+                pr.user.login !== 'github-actions[bot]' ||
+                !/^chore: sync dev → main \(\d{4}-\d{2}-\d{2}\)$/.test(pr.title)) {
+              throw new Error('仅合并本仓库的自动备份 PR，请检查 #' + pr.number);
+            }
+            if (pr.head.sha !== sha || !pr.mergeable || pr.mergeable_state === 'blocked') {
+              throw new Error('分支已更新或暂时无法合并，保留 PR #' + pr.number + ' 等待下次同步。');
+            }
+            // 在服务端再次校验源提交，避免把检查期间的新推送一并合入。
+            const { data: result } = await pulls.merge({ ...target, sha, merge_method: 'merge' });
+            if (!result.merged) throw new Error(result.message);
+            core.info('备份完成 #' + pr.number + '，合并提交 ' + result.sha);
